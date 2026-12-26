@@ -139,7 +139,7 @@ async function main() {
     screenWidth: 1920,
     screenHeight: 1080,
     liveExecution: false,
-    requestFrame: async () => ({ data: 'ZmFrZQ==', mimeType: 'image/jpeg' }),
+    requestFrame: async () => ({ data: 'ZmFrZQ==', mimeType: 'image/png' }),
     requestConfirmation: async (info) => {
       assert.equal(info.actionId, 'fc_1');
       confirmed = true;
@@ -161,6 +161,7 @@ async function main() {
   assert.equal(calls.length, 2);
   assert.equal(calls[1].previous_interaction_id, 'int_1');
   assert.equal(calls[1].input[0].type, 'function_result');
+  assert.equal(calls[1].input[0].result[1].mime_type, 'image/png');
   assert.ok(calls[1].input[0].result[0].text.includes('"safety_acknowledgement":true'));
   assert.ok(events.some((e) => e.type === 'delta' && e.text === 'Email sent!'));
   pass('full Computer Use loop with confirmation and safety_acknowledgement');

@@ -77,7 +77,7 @@ export async function runAgentTask({
   let nextInput = [
     { type: 'text', text: `Active window: ${activeWindow || 'Unknown'}\nUser task: ${cleanGoal}` },
     ...(firstFrame?.data
-      ? [{ type: 'image', data: firstFrame.data, mime_type: firstFrame.mimeType || 'image/jpeg' }]
+      ? [{ type: 'image', data: firstFrame.data, mime_type: firstFrame.mimeType || 'image/png' }]
       : []),
   ];
   let latestScreenshot = firstFrame || null;
@@ -228,7 +228,7 @@ export async function runAgentTask({
           parts.push({
             type: 'image',
             data: latestScreenshot.data,
-            mime_type: latestScreenshot.mimeType || 'image/jpeg',
+            mime_type: latestScreenshot.mimeType || 'image/png',
           });
         }
 

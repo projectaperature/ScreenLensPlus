@@ -1005,7 +1005,7 @@ async function refreshSources() {
  * Sample a single transient frame from live <video> into RAM strictly on submit.
  * Immediately clears & zeroes the offscreen <canvas> so no frame persists anywhere.
  */
-function sampleTransientFrameFromLiveVideo() {
+function sampleTransientFrameFromLiveVideo(mimeType = 'image/jpeg') {
   const vw = el.liveVideo.videoWidth;
   const vh = el.liveVideo.videoHeight;
   if (!state.stream || !vw || !vh) return null;
@@ -1024,12 +1024,15 @@ function sampleTransientFrameFromLiveVideo() {
   canvas.height = outH;
   const ctx = canvas.getContext('2d');
   ctx.drawImage(el.liveVideo, 0, 0, outW, outH);
-  const encoded = canvas.toDataURL('image/jpeg', 0.88);
+  const safeMime = mimeType === 'image/png' ? 'image/png' : 'image/jpeg';
+  const encoded = safeMime === 'image/png'
+    ? canvas.toDataURL('image/png')
+    : canvas.toDataURL('image/jpeg', 0.88);
   ctx.clearRect(0, 0, outW, outH);
   canvas.width = 0;
   canvas.height = 0;
   const base64 = encoded.slice(encoded.indexOf(',') + 1);
-  return { mimeType: 'image/jpeg', data: base64, label: 'full' };
+  return { mimeType: safeMime, data: base64, label: 'full' };
 }
 
 function appendUserMessage(question) {
@@ -1915,7 +1918,7 @@ function bindEvents() {
     let frame = null;
     try {
       if (!state.stream) await startLiveStream();
-      if (state.stream) frame = sampleTransientFrameFromLiveVideo();
+      if (state.stream) frame = sampleTransientFrameFromLiveVideo('image/png');
     } catch {
       frame = null;
     }
