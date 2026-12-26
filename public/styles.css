@@ -1068,6 +1068,11 @@ html.a11y-high-contrast :focus-visible {
   color: var(--accent);
 }
 
+.agent-step-pill[data-status="skipped"] {
+  border-color: rgba(245, 158, 11, 0.44);
+  color: var(--warn);
+}
+
 .agent-step-pill[data-status="blocked"],
 .agent-step-pill[data-status="error"],
 .agent-step-pill[data-status="declined"] {

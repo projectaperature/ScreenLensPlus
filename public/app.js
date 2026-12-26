@@ -733,8 +733,14 @@ function loadHistorySession(session) {
     api.askAbort(state.activeRequestId);
     state.activeRequestId = null;
   }
+  if (state.activeAgentRequestId) {
+    api.agentAbort?.(state.activeAgentRequestId);
+    state.activeAgentRequestId = null;
+  }
   state.activeStreamHandler = null;
+  state.activeAgentHandler = null;
   state.markCurrentStopped = null;
+  hideAgentConfirm();
   state.isSpeaking = false;
   globalThis.speechSynthesis?.cancel();
 
@@ -1141,8 +1147,14 @@ function resetChat() {
     api.askAbort(state.activeRequestId);
     state.activeRequestId = null;
   }
+  if (state.activeAgentRequestId) {
+    api.agentAbort?.(state.activeAgentRequestId);
+    state.activeAgentRequestId = null;
+  }
   state.activeStreamHandler = null;
+  state.activeAgentHandler = null;
   state.markCurrentStopped = null;
+  hideAgentConfirm();
   state.isSpeaking = false;
   globalThis.speechSynthesis?.cancel();
   state.activeSessionId = null;
@@ -1219,6 +1231,10 @@ async function runAgentSubmit(goal) {
   el.questionInput.value = '';
   syncTextareaHeight();
 
+  // Agent Mode needs the full display stream (never a cropped single-window stream)
+  if (state.stream && String(state.selectedSourceId || '').startsWith('window:')) {
+    stopLiveStream();
+  }
   if (!state.stream) {
     await startLiveStream();
   }
@@ -1242,6 +1258,8 @@ async function runAgentSubmit(goal) {
     startResult = await api.agentStart({
       goal,
       model: state.uiPrefs.model || state.defaultModel || 'gemini-4-hydrogen',
+      thinkingLevel: state.uiPrefs.thinkingLevel || 'medium',
+      resolution: state.uiPrefs.resolution || 'high',
     });
   } catch (err) {
     msg.statusText.textContent = err?.message || 'Failed to start agent.';
@@ -1254,7 +1272,10 @@ async function runAgentSubmit(goal) {
   state.activeAgentRequestId = reqId;
   state.markCurrentStopped = () => {
     hideAgentConfirm();
-    msg.statusText.textContent = 'Stopped (Esc×2)';
+    msg.wrap.querySelector('.pulse-dot')?.remove();
+    msg.statusText.textContent = 'Stopped.';
+    attachCopyHandler(msg.copyBtn, fullText || msg.statusText.textContent || 'Stopped.');
+    msg.footer.hidden = false;
   };
 
   state.activeAgentHandler = (evt) => {
@@ -1498,7 +1519,16 @@ async function submitQuestion() {
 
   const reqId = startResult.requestId;
   state.activeRequestId = reqId;
-  state.markCurrentStopped = () => { stopped = true; };
+  state.markCurrentStopped = () => {
+    stopped = true;
+    msg.wrap.querySelector('.pulse-dot')?.remove();
+    if (!fullText && !hadError) {
+      const p = document.createElement('p');
+      p.className = 'md-paragraph';
+      p.textContent = 'Stopped.';
+      msg.body.replaceChildren(p);
+    }
+  };
 
   state.activeStreamHandler = (event) => {
     if (event.requestId !== reqId) return;
@@ -1580,14 +1610,24 @@ async function submitQuestion() {
 }
 
 function abortActiveStream() {
-  if (state.activeAgentRequestId) {
-    state.markCurrentStopped?.();
-    api.agentAbort?.(state.activeAgentRequestId);
-    return;
-  }
-  if (!state.activeRequestId) return;
-  state.markCurrentStopped?.();
-  api.askAbort(state.activeRequestId);
+  const agentId = state.activeAgentRequestId;
+  const askId = state.activeRequestId;
+  if (!agentId && !askId && !state.isStreaming) return;
+
+  const stopMarker = state.markCurrentStopped;
+  state.activeAgentRequestId = null;
+  state.activeAgentHandler = null;
+  state.activeRequestId = null;
+  state.activeStreamHandler = null;
+  state.markCurrentStopped = null;
+
+  hideAgentConfirm();
+  stopMarker?.();
+  setStreamingUi(false);
+
+  if (agentId) api.agentAbort?.(agentId);
+  if (askId) api.askAbort?.(askId);
+  requestAnimationFrame(() => el.questionInput.focus());
 }
 
 async function saveKey() {
@@ -1692,7 +1732,7 @@ function bindEvents() {
   }, { passive: true });
 
   document.addEventListener('pointerdown', (e) => {
-    if (isAnyDialogOpen() || !state.windowPrefs.hideOnBlur) return;
+    if (isAnyDialogOpen() || !state.windowPrefs.hideOnBlur || state.activeAgentRequestId) return;
     const target = e.target;
     if (target instanceof Element && !target.closest('.glass-island')) {
       api.hideWindow();
@@ -1741,21 +1781,20 @@ function bindEvents() {
     submitQuestion();
   });
 
-  el.sendBtn.addEventListener('click', () => {
-    if (state.isStreaming) abortActiveStream();
+  el.sendBtn.addEventListener('click', (e) => {
+    if (state.isStreaming) {
+      e.preventDefault();
+      e.stopPropagation();
+      abortActiveStream();
+    }
   });
 
   document.addEventListener('keydown', (e) => {
     if (isAnyDialogOpen()) return;
     if (e.key === 'Escape') {
       if (state.activeAgentRequestId) {
-        const now = Date.now();
-        if (now - lastEscAt <= 450) {
-          lastEscAt = 0;
-          abortActiveStream();
-        } else {
-          lastEscAt = now;
-        }
+        e.preventDefault();
+        abortActiveStream();
         return;
       }
       api.hideWindow();

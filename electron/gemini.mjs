@@ -367,7 +367,7 @@ export async function testApiKey(candidateKey) {
   }
 }
 
-export async function streamAsk(params, { onEvent, isAborted }) {
+export async function streamAsk(params, { onEvent, isAborted, abortSignal = null }) {
   if (!activeApiKey) {
     const err = new Error('Please configure your Gemini API key in Settings first.');
     err.code = 'API_KEY_REQUIRED';
@@ -380,14 +380,17 @@ export async function streamAsk(params, { onEvent, isAborted }) {
     params.frame = null;
   }
 
+  const checkAborted = () => Boolean(isAborted?.() || abortSignal?.aborted);
+
   try {
     const ai = new GoogleGenAI({ apiKey: activeApiKey });
-    const stream = await ai.interactions.create(request);
+    const reqOpts = abortSignal ? { signal: abortSignal } : undefined;
+    const stream = await ai.interactions.create(request, reqOpts);
     // Clear request payload reference ASAP so transient image bytes can be GC'd while streaming
     request = null;
 
     for await (const event of stream) {
-      if (isAborted?.()) break;
+      if (checkAborted()) break;
       if (!event || !event.event_type) continue;
 
       if (event.event_type === 'step.start' && event.step?.type === 'thought') {
@@ -408,7 +411,7 @@ export async function streamAsk(params, { onEvent, isAborted }) {
     }
   } catch (err) {
     request = null;
-    if (!isAborted?.()) {
+    if (!checkAborted() && err?.name !== 'AbortError') {
       onEvent({
         type: 'error',
         message: formatReadableError(err),

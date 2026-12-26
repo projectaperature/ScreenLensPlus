@@ -32,6 +32,8 @@ import {
 import { isAllowedRevealPath, searchLocalFiles } from './file-search.mjs';
 import { isAllowedAppTarget, resolveAppLaunch } from './app-launcher.mjs';
 import { runAgentTask } from './agent.mjs';
+import { createAgentCursorController } from './agent-cursor.mjs';
+import { shutdownDesktopExecutor } from './desktop-executor.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -91,10 +93,13 @@ let hideTimer = null;
 let isClosingAnim = false;
 let isSettingsOpen = false;
 let lastShownAt = 0;
-const activeRequests = new Map(); // requestId -> { aborted: boolean }
-const activeAgentRuns = new Map(); // requestId -> { aborted: boolean }
+const activeRequests = new Map(); // requestId -> { aborted, ended, abortController, emitEnd }
+const activeAgentRuns = new Map(); // requestId -> { aborted, ended, abortController, emit, emitEnd }
 const pendingAgentConfirms = new Map(); // actionId -> (approved: boolean) => void
 const pendingAgentCaptures = new Map(); // captureId -> (frame) => void
+let agentTargetDisplay = null;
+let agentEscRegistered = false;
+let agentCursor = null;
 
 const DEFAULT_PREFS = {
   hotkey: DEFAULT_HOTKEY,
@@ -590,7 +595,14 @@ function setupDisplayMediaHandler() {
       }
 
       let chosen = null;
-      if (selectedSourceId && selectedSourceId !== 'auto') {
+      if (agentTargetDisplay) {
+        const targetId = String(agentTargetDisplay.id);
+        chosen = sources.find(
+          (s) => s.id.startsWith('screen:') && String(s.display_id) === targetId
+        ) || sources.find((s) => s.id.startsWith('screen:')) || null;
+      }
+
+      if (!chosen && selectedSourceId && selectedSourceId !== 'auto') {
         chosen = sources.find((s) => s.id === selectedSourceId) || null;
       }
 
@@ -669,8 +681,10 @@ function createMainWindow() {
     console.error(`[ScreenLens] Renderer exited (${details?.reason || 'unknown'}); recreating overlay.`);
     for (const req of activeRequests.values()) {
       req.aborted = true;
+      req.abortController?.abort();
     }
     activeRequests.clear();
+    abortAllAgentRuns('renderer_reset', false);
     if (hideTimer) {
       clearTimeout(hideTimer);
       hideTimer = null;
@@ -704,6 +718,7 @@ function createMainWindow() {
     if (
       !isSmokeTest &&
       prefs.hideOnBlur &&
+      activeAgentRuns.size === 0 &&
       !isSettingsOpen &&
       !isClosingAnim &&
       Date.now() - lastShownAt >= 280 &&
@@ -718,6 +733,53 @@ function createMainWindow() {
       ? 'app://screenlens/index.html?hidden=1'
       : 'app://screenlens/index.html'
   );
+}
+
+function disarmAgentEscapeKillSwitch() {
+  if (!agentEscRegistered) return;
+  try {
+    globalShortcut.unregister('Escape');
+  } catch {
+    // Ignore unregister errors
+  }
+  agentEscRegistered = false;
+}
+
+function armAgentEscapeKillSwitch() {
+  if (isSmokeTest || agentEscRegistered) return;
+  try {
+    const ok = globalShortcut.register('Escape', () => {
+      abortAllAgentRuns('Esc', true);
+    });
+    agentEscRegistered = Boolean(ok);
+  } catch {
+    agentEscRegistered = false;
+  }
+}
+
+function abortAllAgentRuns(reason = 'stopped', refocusOverlay = false) {
+  let stopped = false;
+  for (const run of activeAgentRuns.values()) {
+    run.aborted = true;
+    run.abortController?.abort();
+    run.emit?.({ type: 'status', state: 'stopped', detail: `Stopped (${reason}).` });
+    run.emitEnd?.();
+    stopped = true;
+  }
+  activeAgentRuns.clear();
+  for (const resolve of pendingAgentConfirms.values()) resolve(false);
+  pendingAgentConfirms.clear();
+  for (const resolve of pendingAgentCaptures.values()) resolve(null);
+  pendingAgentCaptures.clear();
+  agentTargetDisplay = null;
+  disarmAgentEscapeKillSwitch();
+  agentCursor?.hide?.();
+  if (refocusOverlay && mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  return stopped;
 }
 
 function registerIpcHandlers() {
@@ -929,14 +991,22 @@ function registerIpcHandlers() {
 
   ipcMain.handle('ask:start', async (event, payload) => {
     const requestId = crypto.randomUUID();
-    const state = { aborted: false };
-    activeRequests.set(requestId, state);
-
     const sender = event.sender;
     const emit = (evt) => {
       if (sender.isDestroyed()) return;
       sender.send('ask:event', { requestId, ...evt });
     };
+    const state = {
+      aborted: false,
+      ended: false,
+      abortController: new AbortController(),
+      emitEnd() {
+        if (this.ended) return;
+        this.ended = true;
+        emit({ type: 'end' });
+      },
+    };
+    activeRequests.set(requestId, state);
 
     const fileSearchContext = typeof payload?.fileSearchContext === 'string' && payload.fileSearchContext.trim()
       ? payload.fileSearchContext
@@ -958,10 +1028,11 @@ function registerIpcHandlers() {
           {
             onEvent: emit,
             isAborted: () => state.aborted,
+            abortSignal: state.abortController.signal,
           }
         );
       } catch (err) {
-        if (!state.aborted) {
+        if (!state.aborted && err?.name !== 'AbortError') {
           emit({
             type: 'error',
             code: err?.code || undefined,
@@ -973,7 +1044,7 @@ function registerIpcHandlers() {
         if (payload && typeof payload === 'object') {
           payload.frame = null;
         }
-        emit({ type: 'end' });
+        state.emitEnd();
       }
     })();
 
@@ -985,21 +1056,38 @@ function registerIpcHandlers() {
     const req = activeRequests.get(id);
     if (req) {
       req.aborted = true;
+      req.abortController?.abort();
+      activeRequests.delete(id);
+      req.emitEnd?.();
       return { ok: true };
     }
     return { ok: false };
   });
 
   ipcMain.handle('agent:start', async (event, payload) => {
-    const requestId = crypto.randomUUID();
-    const runState = { aborted: false };
-    activeAgentRuns.set(requestId, runState);
+    // Stop any previous run cleanly so only one agent controls the desktop at a time
+    if (activeAgentRuns.size > 0) {
+      abortAllAgentRuns('superseded', false);
+    }
 
+    const requestId = crypto.randomUUID();
     const sender = event.sender;
     const emit = (evt) => {
       if (sender.isDestroyed()) return;
       sender.send('agent:event', { requestId, ...evt });
     };
+    const runState = {
+      aborted: false,
+      ended: false,
+      abortController: new AbortController(),
+      emit,
+      emitEnd() {
+        if (this.ended) return;
+        this.ended = true;
+        emit({ type: 'end' });
+      },
+    };
+    activeAgentRuns.set(requestId, runState);
 
     const requestFrame = () =>
       new Promise((resolve) => {
@@ -1037,9 +1125,43 @@ function registerIpcHandlers() {
       });
 
     const display = getCursorDisplay();
+    agentTargetDisplay = display;
+    const bounds = display.bounds;
     const scaleFactor = display.scaleFactor || 1;
-    const screenWidth = Math.round(display.bounds.width * scaleFactor);
-    const screenHeight = Math.round(display.bounds.height * scaleFactor);
+    const screenWidth = Math.round(bounds.width * scaleFactor);
+    const screenHeight = Math.round(bounds.height * scaleFactor);
+
+    const pointMapper = (normX, normY) => {
+      const clampedX = Math.max(0, Math.min(1000, Number(normX) || 0));
+      const clampedY = Math.max(0, Math.min(1000, Number(normY) || 0));
+      const localDipX = Math.round((clampedX / 1000) * bounds.width);
+      const localDipY = Math.round((clampedY / 1000) * bounds.height);
+      const globalDipX = bounds.x + localDipX;
+      const globalDipY = bounds.y + localDipY;
+      try {
+        if (typeof screen.dipToScreenPoint === 'function') {
+          const phys = screen.dipToScreenPoint({ x: globalDipX, y: globalDipY });
+          return {
+            localDipX,
+            localDipY,
+            physX: Math.round(phys.x),
+            physY: Math.round(phys.y),
+          };
+        }
+      } catch {
+        // Fallback to scaleFactor multiplication below
+      }
+      return {
+        localDipX,
+        localDipY,
+        physX: Math.round(globalDipX * scaleFactor),
+        physY: Math.round(globalDipY * scaleFactor),
+      };
+    };
+
+    const dryRun = !prefs.allowLiveInput;
+    armAgentEscapeKillSwitch();
+    await agentCursor?.showForDisplay?.(display, { dryRun });
 
     (async () => {
       try {
@@ -1051,13 +1173,18 @@ function registerIpcHandlers() {
           screenHeight,
           liveExecution: Boolean(prefs.allowLiveInput),
           useDecisionSafety: Boolean(prefs.useDecisionSafety),
+          thinkingLevel: typeof payload?.thinkingLevel === 'string' ? payload.thinkingLevel : 'medium',
+          resolution: typeof payload?.resolution === 'string' ? payload.resolution : 'high',
           requestFrame,
           requestConfirmation,
           onEvent: emit,
           isAborted: () => runState.aborted,
+          abortSignal: runState.abortController.signal,
+          pointMapper,
+          cursorController: agentCursor,
         });
       } catch (err) {
-        if (!runState.aborted) {
+        if (!runState.aborted && err?.name !== 'AbortError') {
           emit({
             type: 'error',
             code: err?.code || undefined,
@@ -1066,7 +1193,12 @@ function registerIpcHandlers() {
         }
       } finally {
         activeAgentRuns.delete(requestId);
-        emit({ type: 'end' });
+        if (activeAgentRuns.size === 0) {
+          agentTargetDisplay = null;
+          disarmAgentEscapeKillSwitch();
+          agentCursor?.hide?.();
+        }
+        runState.emitEnd();
       }
     })();
 
@@ -1075,25 +1207,24 @@ function registerIpcHandlers() {
 
   ipcMain.handle('agent:abort', (_e, payload) => {
     const id = payload?.requestId;
-    let stopped = false;
     if (id && activeAgentRuns.has(id)) {
-      activeAgentRuns.get(id).aborted = true;
-      stopped = true;
-    } else {
-      for (const run of activeAgentRuns.values()) {
-        run.aborted = true;
-        stopped = true;
+      const run = activeAgentRuns.get(id);
+      run.aborted = true;
+      run.abortController?.abort();
+      activeAgentRuns.delete(id);
+      for (const resolve of pendingAgentConfirms.values()) resolve(false);
+      pendingAgentConfirms.clear();
+      for (const resolve of pendingAgentCaptures.values()) resolve(null);
+      pendingAgentCaptures.clear();
+      if (activeAgentRuns.size === 0) {
+        agentTargetDisplay = null;
+        disarmAgentEscapeKillSwitch();
+        agentCursor?.hide?.();
       }
+      run.emitEnd?.();
+      return { ok: true };
     }
-    for (const resolve of pendingAgentConfirms.values()) {
-      resolve(false);
-    }
-    pendingAgentConfirms.clear();
-    for (const resolve of pendingAgentCaptures.values()) {
-      resolve(null);
-    }
-    pendingAgentCaptures.clear();
-    return { ok: stopped };
+    return { ok: abortAllAgentRuns('user', false) };
   });
 
   ipcMain.handle('agent:confirm', (_e, payload) => {
@@ -1314,16 +1445,13 @@ if (!gotLock) {
   app.on('will-quit', () => {
     for (const req of activeRequests.values()) {
       req.aborted = true;
+      req.abortController?.abort();
     }
     activeRequests.clear();
-    for (const run of activeAgentRuns.values()) {
-      run.aborted = true;
-    }
-    activeAgentRuns.clear();
-    for (const resolve of pendingAgentConfirms.values()) resolve(false);
-    pendingAgentConfirms.clear();
-    for (const resolve of pendingAgentCaptures.values()) resolve(null);
-    pendingAgentCaptures.clear();
+    abortAllAgentRuns('quit', false);
+    agentCursor?.destroy?.();
+    agentCursor = null;
+    shutdownDesktopExecutor();
     if (hideTimer) {
       clearTimeout(hideTimer);
       hideTimer = null;
@@ -1341,6 +1469,7 @@ if (!gotLock) {
     setupAppProtocol();
     setupPermissionHandlers();
     setupDisplayMediaHandler();
+    agentCursor = createAgentCursorController({ isSmokeTest });
     registerIpcHandlers();
     createMainWindow();
 

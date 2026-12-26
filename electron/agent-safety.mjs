@@ -70,11 +70,21 @@ export async function evaluateAgentAction({
   }
 
   // 3. Dangerous keyboard shortcut guard
-  const keys = String(rawArgs?.keys || '').trim().toLowerCase().replace(/\s+/g, '');
-  if ((actionName === 'key_combo' || actionName === 'key_combination') && DANGEROUS_KEY_COMBOS.has(keys)) {
+  const rawKeysValue = rawArgs?.keys != null ? rawArgs.keys : rawArgs?.key;
+  const displayKeys = Array.isArray(rawKeysValue)
+    ? rawKeysValue.map((k) => String(k || '').trim()).filter(Boolean).join('+')
+    : String(rawKeysValue || '').trim();
+  const normalizedKeys = displayKeys.toLowerCase().replace(/\s+/g, '');
+  if (
+    (actionName === 'hotkey' ||
+      actionName === 'key_combo' ||
+      actionName === 'key_combination' ||
+      actionName === 'press_key') &&
+    DANGEROUS_KEY_COMBOS.has(normalizedKeys)
+  ) {
     return {
       decision: 'require_confirmation',
-      explanation: `Potentially destructive shortcut: ${rawArgs.keys}`,
+      explanation: `Potentially destructive shortcut: ${displayKeys}`,
       riskScore: 0.85,
       source: 'heuristic',
     };
