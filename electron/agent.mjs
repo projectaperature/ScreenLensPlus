@@ -91,9 +91,15 @@ function isAbortLikeError(err, isAborted, abortSignal) {
   return err.name === 'AbortError' || /aborted|abort/i.test(String(err.message || ''));
 }
 
-function getPostActionDelayMs(actionName, rawArgs, liveExecution) {
-  if (actionName === 'wait' || actionName === 'take_screenshot') return 0;
-  if (!liveExecution) return 180;
+const MAX_ACTION_HISTORY = 12;
+
+function getSettleWindow(actionName, rawArgs, liveExecution) {
+  if (actionName === 'wait' || actionName === 'take_screenshot') {
+    return { minMs: 0, maxMs: 0 };
+  }
+  if (!liveExecution) {
+    return { minMs: 0, maxMs: 180 };
+  }
   if (
     actionName === 'click' ||
     actionName === 'double_click' ||
@@ -104,7 +110,7 @@ function getPostActionDelayMs(actionName, rawArgs, liveExecution) {
     actionName === 'key_combination' ||
     (actionName === 'type' && rawArgs?.press_enter)
   ) {
-    return 700;
+    return { minMs: 80, maxMs: 700 };
   }
   if (
     actionName === 'scroll' ||
@@ -114,9 +120,100 @@ function getPostActionDelayMs(actionName, rawArgs, liveExecution) {
     actionName === 'middle_click' ||
     actionName === 'type'
   ) {
-    return 400;
+    return { minMs: 50, maxMs: 400 };
   }
-  return 200;
+  return { minMs: 50, maxMs: 200 };
+}
+
+/**
+ * Wait after an action until two consecutive probe frame hashes match or maxMs elapses.
+ */
+export async function waitForScreenSettle({
+  minMs = 0,
+  maxMs = 0,
+  pollIntervalMs = 100,
+  requestFrame,
+  abortSignal = null,
+}) {
+  if (maxMs <= 0 || abortSignal?.aborted) {
+    return { settled: false, elapsedMs: 0, lastFrame: null };
+  }
+  const start = performance.now();
+  if (minMs > 0) {
+    await sleepAbortable(Math.min(minMs, maxMs), abortSignal);
+  }
+  if (abortSignal?.aborted) {
+    return { settled: false, elapsedMs: Math.round(performance.now() - start), lastFrame: null };
+  }
+
+  let prevHash = '';
+  let lastFrame = null;
+  let settled = false;
+
+  while (performance.now() - start < maxMs) {
+    const frame = await requestFrame?.({ purpose: 'probe' });
+    if (abortSignal?.aborted) {
+      break;
+    }
+    if (frame?.data) {
+      lastFrame = frame;
+      const h = hashFrame(frame);
+      if (h && prevHash && h === prevHash) {
+        settled = true;
+        break;
+      }
+      prevHash = h;
+    }
+    const remaining = maxMs - (performance.now() - start);
+    if (remaining <= 0) break;
+    await sleepAbortable(Math.min(pollIntervalMs, remaining), abortSignal);
+    if (abortSignal?.aborted) break;
+  }
+
+  return { settled, elapsedMs: Math.round(performance.now() - start), lastFrame };
+}
+
+function buildActionHistoryLine({
+  stepNum,
+  actionName,
+  coords,
+  intent,
+  outcome,
+  activeWindow,
+  dryRun = false,
+  confirmed = false,
+  error = '',
+  skippedDuplicate = false,
+}) {
+  const coordPart = coords ? ` (${coords.x},${coords.y})` : '';
+  const intentPart = intent ? ` "${intent}"` : '';
+  const tags = [];
+  if (dryRun) tags.push('[dry-run]');
+  if (confirmed) tags.push('(user confirmed)');
+  const tagPart = tags.length > 0 ? ` ${tags.join(' ')}` : '';
+  if (skippedDuplicate) {
+    return `Step ${stepNum}: ${actionName}${coordPart}${intentPart} -> skipped duplicate (DO NOT click there again; try a different target, press Meta and type the app name, or stop), active window "${activeWindow || 'Unknown'}"`;
+  }
+  if (error) {
+    return `Step ${stepNum}: ${actionName}${coordPart}${intentPart} -> error: ${error}${tagPart}, active window "${activeWindow || 'Unknown'}"`;
+  }
+  return `Step ${stepNum}: ${actionName}${coordPart}${intentPart} -> ${outcome}${tagPart}, active window now "${activeWindow || 'Unknown'}"`;
+}
+
+function buildStatelessInput(goal, activeWindow, history, screenshot, makeImageBlock) {
+  const recent = history.slice(-MAX_ACTION_HISTORY);
+  const historyText = recent.length > 0 ? recent.join('\n') : '(none yet)';
+  const text = [
+    `User task: ${goal}`,
+    `Active window: ${activeWindow || 'Unknown'}`,
+    'Actions so far (most recent last):',
+    historyText,
+    'Current screenshot attached. Decide the next action, or stop and summarize if the task is complete.',
+  ].join('\n');
+  return [
+    { type: 'text', text },
+    ...(screenshot?.data ? [makeImageBlock(screenshot)] : []),
+  ];
 }
 
 function formatCursorLabel(actionName, intent, dryRun) {
@@ -150,8 +247,9 @@ export async function runAgentTask({
   screenHeight = 1080,
   liveExecution = false,
   useDecisionSafety = false,
-  thinkingLevel = 'medium',
-  resolution = 'high',
+  thinkingLevel = 'low',
+  resolution = 'medium',
+  historyMode = 'stateless',
   maxSteps = MAX_AGENT_STEPS,
   requestFrame,
   requestConfirmation,
@@ -176,10 +274,11 @@ export async function runAgentTask({
 
   const safeThinking = typeof thinkingLevel === 'string' && THINKING_ALLOWLIST.has(thinkingLevel)
     ? thinkingLevel
-    : 'medium';
+    : 'low';
   const safeResolution = typeof resolution === 'string' && RESOLUTION_ALLOWLIST.has(resolution)
     ? resolution
-    : 'high';
+    : 'medium';
+  const useChainedHistory = historyMode === 'chained';
 
   const checkAborted = () => Boolean(isAborted?.() || abortSignal?.aborted);
   const ai = client || new GoogleGenAI({ apiKey });
@@ -202,25 +301,33 @@ export async function runAgentTask({
     onEvent({ type: 'status', state: 'thinking', detail: `Planning: ${cleanGoal}` });
     cursorController?.setStatus?.(`Planning: ${cleanGoal.slice(0, 28)}`);
 
-    const firstFrame = await requestFrame();
+    const initStart = performance.now();
+    const [firstFrame, initialWindow] = await Promise.all([
+      requestFrame(),
+      windowTitleFn(),
+    ]);
+    let initialCaptureMs = performance.now() - initStart;
     if (checkAborted()) {
       onEvent({ type: 'status', state: 'stopped', detail: 'Stopped before first action.' });
       return;
     }
 
-    let activeWindow = await windowTitleFn();
+    let activeWindow = initialWindow;
     let latestScreenshot = firstFrame || null;
     let prevFrameHash = hashFrame(latestScreenshot);
     let prevActiveWindow = activeWindow;
     let lastPointerAction = null; // { actionName, dipX, dipY }
     let consecutiveNoProgress = 0;
     let consecutiveExecErrors = 0;
+    const actionHistory = [];
 
     let previousInteractionId = null;
-    let nextInput = [
-      { type: 'text', text: `Active window: ${activeWindow || 'Unknown'}\nUser task: ${cleanGoal}` },
-      ...(firstFrame?.data ? [makeImageBlock(firstFrame)] : []),
-    ];
+    let nextInput = useChainedHistory
+      ? [
+          { type: 'text', text: `Active window: ${activeWindow || 'Unknown'}\nUser task: ${cleanGoal}` },
+          ...(firstFrame?.data ? [makeImageBlock(firstFrame)] : []),
+        ]
+      : buildStatelessInput(cleanGoal, activeWindow, actionHistory, latestScreenshot, makeImageBlock);
 
     for (let stepNum = 1; stepNum <= maxSteps; stepNum += 1) {
       if (checkAborted()) {
@@ -228,29 +335,57 @@ export async function runAgentTask({
         return;
       }
 
+      const stepStart = performance.now();
+      let stepCaptureMs = stepNum === 1 ? initialCaptureMs : 0;
+      let stepModelMs = 0;
+      let stepExecMs = 0;
+      let stepSettleMs = 0;
+      const emitStepTiming = () => {
+        const totalMs = Math.round(
+          (performance.now() - stepStart) + (stepNum === 1 ? initialCaptureMs : 0),
+        );
+        onEvent({
+          type: 'timing',
+          step: stepNum,
+          captureMs: Math.round(stepCaptureMs),
+          modelMs: Math.round(stepModelMs),
+          execMs: Math.round(stepExecMs),
+          settleMs: Math.round(stepSettleMs),
+          totalMs,
+        });
+      };
+
       onEvent({ type: 'thinking', step: stepNum });
       cursorController?.setStatus?.(`Thinking (step ${stepNum})…`);
 
+      const stepInput = useChainedHistory
+        ? nextInput
+        : buildStatelessInput(cleanGoal, activeWindow, actionHistory, latestScreenshot, makeImageBlock);
+
       const createArgs = {
         model,
-        input: nextInput,
+        input: stepInput,
         tools,
         system_instruction: AGENT_SYSTEM_PROMPT,
         generation_config: { thinking_level: safeThinking },
       };
-      if (previousInteractionId) {
+      if (useChainedHistory && previousInteractionId) {
         createArgs.previous_interaction_id = previousInteractionId;
       }
 
       const reqOpts = abortSignal ? { signal: abortSignal } : undefined;
+      const modelStart = performance.now();
       const interaction = await ai.interactions.create(createArgs, reqOpts);
+      stepModelMs += performance.now() - modelStart;
 
       if (checkAborted()) {
         onEvent({ type: 'status', state: 'stopped', detail: 'Stopped by user.' });
         return;
       }
 
-      previousInteractionId = interaction.id;
+      if (useChainedHistory) {
+        previousInteractionId = interaction.id;
+      }
 
       if (interaction.output_text) {
         onEvent({ type: 'delta', text: interaction.output_text });
@@ -258,6 +393,7 @@ export async function runAgentTask({
 
       const functionCalls = (interaction.steps || []).filter((s) => s && s.type === 'function_call');
       if (functionCalls.length === 0) {
+        emitStepTiming();
         onEvent({ type: 'status', state: 'idle', detail: 'Task complete.' });
         onEvent({ type: 'done', usage: interaction.usage ?? null });
         return;
@@ -277,8 +413,16 @@ export async function runAgentTask({
 
         // Dedicated take_screenshot handling: no click, no cursor move
         if (actionName === 'take_screenshot') {
-          activeWindow = await windowTitleFn();
-          latestScreenshot = await requestFrame();
+          const capStart = performance.now();
+          [activeWindow, latestScreenshot] = await Promise.all([
+            windowTitleFn(),
+            requestFrame(),
+          ]);
+          stepCaptureMs += performance.now() - capStart;
+          if (checkAborted()) {
+            onEvent({ type: 'status', state: 'stopped', detail: 'Stopped by user.' });
+            return;
+          }
           prevFrameHash = hashFrame(latestScreenshot);
           prevActiveWindow = activeWindow;
           onEvent({
@@ -291,18 +435,33 @@ export async function runAgentTask({
             coords: null,
             detail: intent || 'Captured fresh screenshot',
           });
-          const parts = [
-            { type: 'text', text: JSON.stringify({ ok: true, active_window: activeWindow || 'Unknown' }) },
-          ];
-          if (latestScreenshot?.data) {
-            parts.push(makeImageBlock(latestScreenshot));
+          actionHistory.push(
+            buildActionHistoryLine({
+              stepNum,
+              actionName,
+              coords: null,
+              intent,
+              outcome: 'ok',
+              activeWindow,
+            }),
+          );
+          if (actionHistory.length > MAX_ACTION_HISTORY) {
+            actionHistory.splice(0, actionHistory.length - MAX_ACTION_HISTORY);
           }
-          functionResponses.push({
-            type: 'function_result',
-            name: actionName,
-            call_id: actionId,
-            result: parts,
-          });
+          if (useChainedHistory) {
+            const parts = [
+              { type: 'text', text: JSON.stringify({ ok: true, active_window: activeWindow || 'Unknown' }) },
+            ];
+            if (latestScreenshot?.data) {
+              parts.push(makeImageBlock(latestScreenshot));
+            }
+            functionResponses.push({
+              type: 'function_result',
+              name: actionName,
+              call_id: actionId,
+              result: parts,
+            });
+          }
           continue;
         }
 
@@ -406,25 +565,49 @@ export async function runAgentTask({
               return;
             }
 
-            activeWindow = await windowTitleFn();
-            latestScreenshot = await requestFrame();
-            const meta = {
-              ok: false,
-              skipped_duplicate: true,
-              active_window: activeWindow || 'Unknown',
-              error:
-                'Duplicate action blocked: you already tried that exact action at those coordinates. Do NOT click there again. Either try a different target, press the Windows/Meta key and type the app name, or stop and explain what went wrong.',
-            };
-            const parts = [{ type: 'text', text: JSON.stringify(meta) }];
-            if (latestScreenshot?.data) {
-              parts.push(makeImageBlock(latestScreenshot));
+            const dupCapStart = performance.now();
+            [activeWindow, latestScreenshot] = await Promise.all([
+              windowTitleFn(),
+              requestFrame(),
+            ]);
+            stepCaptureMs += performance.now() - dupCapStart;
+            if (checkAborted()) {
+              onEvent({ type: 'status', state: 'stopped', detail: 'Stopped by user.' });
+              return;
             }
-            functionResponses.push({
-              type: 'function_result',
-              name: actionName,
-              call_id: actionId,
-              result: parts,
-            });
+            const dupCoords = { x: Math.round(dipCoords.x), y: Math.round(dipCoords.y) };
+            actionHistory.push(
+              buildActionHistoryLine({
+                stepNum,
+                actionName,
+                coords: dupCoords,
+                intent,
+                activeWindow,
+                skippedDuplicate: true,
+              }),
+            );
+            if (actionHistory.length > MAX_ACTION_HISTORY) {
+              actionHistory.splice(0, actionHistory.length - MAX_ACTION_HISTORY);
+            }
+            if (useChainedHistory) {
+              const meta = {
+                ok: false,
+                skipped_duplicate: true,
+                active_window: activeWindow || 'Unknown',
+                error:
+                  'Duplicate action blocked: you already tried that exact action at those coordinates. Do NOT click there again. Either try a different target, press the Windows/Meta key and type the app name, or stop and explain what went wrong.',
+              };
+              const parts = [{ type: 'text', text: JSON.stringify(meta) }];
+              if (latestScreenshot?.data) {
+                parts.push(makeImageBlock(latestScreenshot));
+              }
+              functionResponses.push({
+                type: 'function_result',
+                name: actionName,
+                call_id: actionId,
+                result: parts,
+              });
+            }
             continue;
           }
         }
@@ -443,9 +626,9 @@ export async function runAgentTask({
             label: cursorLabel,
             action: actionName,
             dryRun: !liveExecution,
-            durationMs: 220,
+            durationMs: 120,
           });
-          await sleepAbortable(230, abortSignal);
+          await sleepAbortable(130, abortSignal);
           if (checkAborted()) {
             onEvent({ type: 'status', state: 'stopped', detail: 'Stopped by user.' });
             return;
@@ -462,9 +645,9 @@ export async function runAgentTask({
             dipCoords.startY,
             dipCoords.endX,
             dipCoords.endY,
-            { label: cursorLabel, dryRun: !liveExecution, durationMs: 340 },
+            { label: cursorLabel, dryRun: !liveExecution, durationMs: 220 },
           );
-          await sleepAbortable(240, abortSignal);
+          await sleepAbortable(150, abortSignal);
           if (checkAborted()) {
             onEvent({ type: 'status', state: 'stopped', detail: 'Stopped by user.' });
             return;
@@ -488,23 +671,41 @@ export async function runAgentTask({
           detail: intent || actionName,
         });
 
+        const execStart = performance.now();
         const execRes = await actionExecutor(actionName, physArgs, { dryRun: !liveExecution });
+        stepExecMs += performance.now() - execStart;
         if (checkAborted()) {
           onEvent({ type: 'status', state: 'stopped', detail: 'Stopped by user.' });
           return;
         }
 
-        const delayMs = getPostActionDelayMs(actionName, rawArgs, liveExecution);
-        if (delayMs > 0) {
-          await sleepAbortable(delayMs, abortSignal);
+        const settleWindow = getSettleWindow(actionName, rawArgs, liveExecution);
+        if (settleWindow.maxMs > 0) {
+          const settleStart = performance.now();
+          await waitForScreenSettle({
+            minMs: settleWindow.minMs,
+            maxMs: settleWindow.maxMs,
+            pollIntervalMs: 100,
+            requestFrame,
+            abortSignal,
+          });
+          stepSettleMs += performance.now() - settleStart;
           if (checkAborted()) {
             onEvent({ type: 'status', state: 'stopped', detail: 'Stopped by user.' });
             return;
           }
         }
 
-        activeWindow = await windowTitleFn();
-        latestScreenshot = await requestFrame();
+        const postCapStart = performance.now();
+        [activeWindow, latestScreenshot] = await Promise.all([
+          windowTitleFn(),
+          requestFrame(),
+        ]);
+        stepCaptureMs += performance.now() - postCapStart;
+        if (checkAborted()) {
+          onEvent({ type: 'status', state: 'stopped', detail: 'Stopped by user.' });
+          return;
+        }
         const nextHash = hashFrame(latestScreenshot);
 
         if (execRes.ok) {
@@ -541,7 +742,25 @@ export async function runAgentTask({
           detail: execRes.ok ? (intent || actionName) : (execRes.error || 'Action failed'),
         });
 
+        actionHistory.push(
+          buildActionHistoryLine({
+            stepNum,
+            actionName,
+            coords: loggedCoords,
+            intent,
+            outcome: execRes.ok ? 'ok' : 'error',
+            activeWindow,
+            dryRun: !liveExecution,
+            confirmed: safetyAcknowledged,
+            error: execRes.ok ? '' : (execRes.error || 'Action failed'),
+          }),
+        );
+        if (actionHistory.length > MAX_ACTION_HISTORY) {
+          actionHistory.splice(0, actionHistory.length - MAX_ACTION_HISTORY);
+        }
+
         if (consecutiveExecErrors >= 2) {
+          emitStepTiming();
           onEvent({
             type: 'status',
             state: 'stopped',
@@ -551,28 +770,33 @@ export async function runAgentTask({
           return;
         }
 
-        const meta = {
-          ok: Boolean(execRes.ok),
-          dry_run: !liveExecution,
-          active_window: activeWindow || 'Unknown',
-        };
-        if (execRes.error) meta.error = execRes.error;
-        if (safetyAcknowledged) meta.safety_acknowledgement = true;
+        if (useChainedHistory) {
+          const meta = {
+            ok: Boolean(execRes.ok),
+            dry_run: !liveExecution,
+            active_window: activeWindow || 'Unknown',
+          };
+          if (execRes.error) meta.error = execRes.error;
+          if (safetyAcknowledged) meta.safety_acknowledgement = true;
 
-        const parts = [{ type: 'text', text: JSON.stringify(meta) }];
-        if (latestScreenshot?.data) {
-          parts.push(makeImageBlock(latestScreenshot));
+          const parts = [{ type: 'text', text: JSON.stringify(meta) }];
+          if (latestScreenshot?.data) {
+            parts.push(makeImageBlock(latestScreenshot));
+          }
+
+          functionResponses.push({
+            type: 'function_result',
+            name: actionName,
+            call_id: actionId,
+            result: parts,
+          });
         }
-
-        functionResponses.push({
-          type: 'function_result',
-          name: actionName,
-          call_id: actionId,
-          result: parts,
-        });
       }
 
-      nextInput = functionResponses;
+      emitStepTiming();
+      if (useChainedHistory) {
+        nextInput = functionResponses;
+      }
     }
 
     onEvent({ type: 'status', state: 'idle', detail: 'Reached max steps.' });

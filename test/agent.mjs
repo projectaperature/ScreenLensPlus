@@ -11,7 +11,7 @@ import {
   toSendKeysSyntax,
 } from '../electron/desktop-executor.mjs';
 import { evaluateAgentAction } from '../electron/agent-safety.mjs';
-import { runAgentTask } from '../electron/agent.mjs';
+import { runAgentTask, waitForScreenSettle } from '../electron/agent.mjs';
 
 async function main() {
   let passed = 0;
@@ -140,19 +140,41 @@ async function main() {
   });
   assert.equal(blk.decision, 'blocked');
 
-  const d2 = await evaluateAgentAction({
+  let d2Calls = 0;
+  const benignClickD2 = await evaluateAgentAction({
     actionName: 'click',
     arguments: { intent: 'Click final button' },
     useDecisionModel: true,
     decisionRiskThreshold: 0.6,
     decisionClient: {
       decisions: {
-        create: async () => ({
-          answers: { is_irreversible_or_sensitive: { noul: 0.91, confidence: 0.95 } },
-        }),
+        create: async () => {
+          d2Calls += 1;
+          return { answers: { is_irreversible_or_sensitive: { noul: 0.91, confidence: 0.95 } } };
+        },
       },
     },
   });
+  assert.equal(benignClickD2.decision, 'allow', 'Benign click must skip gemini-decision-2');
+  assert.equal(d2Calls, 0, 'gemini-decision-2 must not be called for benign click');
+
+  const d2 = await evaluateAgentAction({
+    actionName: 'type',
+    arguments: { intent: 'Enter message body', text: 'hello' },
+    useDecisionModel: true,
+    decisionRiskThreshold: 0.6,
+    decisionClient: {
+      decisions: {
+        create: async () => {
+          d2Calls += 1;
+          return {
+            answers: { is_irreversible_or_sensitive: { noul: 0.91, confidence: 0.95 } },
+          };
+        },
+      },
+    },
+  });
+  assert.equal(d2Calls, 1, 'gemini-decision-2 must be called for type actions');
   assert.equal(d2.decision, 'require_confirmation');
   assert.equal(d2.source, 'gemini_decision_2');
   pass('multi-layer safety gate (heuristics, hotkey arrays, window guard, Gemini safety, decision-2)');
@@ -224,6 +246,7 @@ async function main() {
     liveExecution: false,
     thinkingLevel: 'medium',
     resolution: 'high',
+    historyMode: 'chained',
     cursorController: fakeCursor,
     requestFrame: async () => ({ data: 'ZmFrZQ==', mimeType: 'image/png' }),
     requestConfirmation: async (info) => {
@@ -259,7 +282,136 @@ async function main() {
   assert.ok(cursorCalls.some((c) => c.type === 'pulse' && c.x === 960 && c.y === 540));
   assert.ok(cursorCalls.some((c) => c.type === 'hide'));
   assert.ok(events.some((e) => e.type === 'delta' && e.text === 'Email sent!'));
-  pass('full Computer Use loop with cursorController, take_screenshot, resolution, and safety_acknowledgement');
+  assert.equal(events.filter((e) => e.type === 'timing').length, 3, 'One timing event per step');
+  pass('full Computer Use chained loop with cursorController, take_screenshot, resolution, timing, and safety_acknowledgement');
+
+  // 7b. Stateless mode (default): no previous_interaction_id, single screenshot, compact action log, low thinking & medium resolution defaults
+  const statelessCalls = [];
+  const statelessEvents = [];
+  const statelessClient = {
+    interactions: {
+      create: async (args) => {
+        statelessCalls.push(args);
+        if (statelessCalls.length === 1) {
+          return {
+            id: 's_1',
+            output_text: '',
+            steps: [
+              {
+                type: 'function_call',
+                id: 'sfc_1',
+                name: 'click',
+                arguments: { x: 250, y: 750, intent: 'Click Discord icon' },
+              },
+            ],
+          };
+        }
+        return { id: 's_2', output_text: 'Opened Discord.', steps: [] };
+      },
+    },
+  };
+
+  await runAgentTask({
+    goal: 'Open Discord',
+    client: statelessClient,
+    screenWidth: 1920,
+    screenHeight: 1080,
+    liveExecution: false,
+    requestFrame: async () => ({ data: 'ZmFrZQ==', mimeType: 'image/png' }),
+    requestConfirmation: async () => true,
+    actionExecutor: async () => ({ ok: true, dryRun: true }),
+    windowTitleFn: async () => (statelessCalls.length === 0 ? 'Desktop' : 'Discord'),
+    onEvent: (evt) => statelessEvents.push(evt),
+    isAborted: () => false,
+  });
+
+  assert.equal(statelessCalls.length, 2);
+  assert.equal(statelessCalls[0].generation_config.thinking_level, 'low', 'Default thinking must be low');
+  assert.equal(statelessCalls[0].input[1].resolution, 'medium', 'Default resolution must be medium');
+  assert.equal(statelessCalls[1].previous_interaction_id, undefined, 'Stateless mode must not chain previous_interaction_id');
+  const s1Images = statelessCalls[1].input.filter((part) => part.type === 'image');
+  assert.equal(s1Images.length, 1, 'Stateless mode must attach exactly one screenshot per step');
+  assert.equal(s1Images[0].mime_type, 'image/png');
+  const s1Text = statelessCalls[1].input.find((part) => part.type === 'text')?.text || '';
+  assert.ok(s1Text.includes('Step 1: click (480,810) "Click Discord icon"'), `Expected Step 1 log line, got:\n${s1Text}`);
+  assert.ok(s1Text.includes('[dry-run]'), 'Expected [dry-run] tag in stateless log');
+  assert.equal(statelessEvents.filter((e) => e.type === 'timing').length, 2, 'Expected 1 timing event per step');
+  for (const t of statelessEvents.filter((e) => e.type === 'timing')) {
+    assert.equal(typeof t.captureMs, 'number');
+    assert.equal(typeof t.modelMs, 'number');
+    assert.equal(typeof t.execMs, 'number');
+    assert.equal(typeof t.settleMs, 'number');
+    assert.equal(typeof t.totalMs, 'number');
+  }
+  pass('stateless mode defaults (low thinking, medium res, single image, action log, timing)');
+
+  // 7c. Adaptive settle: identical probe frames settle fast; changing frames stop at maxMs
+  let sameCalls = 0;
+  const sameStart = performance.now();
+  const sameRes = await waitForScreenSettle({
+    minMs: 80,
+    maxMs: 700,
+    pollIntervalMs: 100,
+    requestFrame: async (opts) => {
+      assert.equal(opts?.purpose, 'probe');
+      sameCalls += 1;
+      return { data: 'c3RhdGlj', mimeType: 'image/jpeg' };
+    },
+  });
+  const sameElapsed = performance.now() - sameStart;
+  assert.equal(sameRes.settled, true, 'Identical frames must mark settled');
+  assert.equal(sameCalls, 2, 'Two identical probes should settle');
+  assert.ok(sameElapsed < 450, `Expected fast settle (<450ms), got ${Math.round(sameElapsed)}ms`);
+
+  let changingIdx = 0;
+  const changingStart = performance.now();
+  const changingRes = await waitForScreenSettle({
+    minMs: 40,
+    maxMs: 260,
+    pollIntervalMs: 70,
+    requestFrame: async () => {
+      changingIdx += 1;
+      return { data: `ZnJhbWVfJHtjaGFuZ2luZ0lkeH0_${changingIdx}`, mimeType: 'image/jpeg' };
+    },
+  });
+  const changingElapsed = performance.now() - changingStart;
+  assert.equal(changingRes.settled, false, 'Continuously changing frames must stop at maxMs');
+  assert.ok(changingElapsed >= 240, `Expected wait until maxMs (~260ms), got ${Math.round(changingElapsed)}ms`);
+  assert.ok(changingElapsed < 600, `Expected bounded wait (<600ms), got ${Math.round(changingElapsed)}ms`);
+  pass('adaptive waitForScreenSettle settles early on static screen and caps at maxMs');
+
+  // 7d. Decision model skipped for routine click/scroll, called for confirm-verb click & hotkey
+  let gateCalls = 0;
+  const mockDecisionClient = {
+    decisions: {
+      create: async () => {
+        gateCalls += 1;
+        return { answers: { is_irreversible_or_sensitive: { noul: 0.1 } } };
+      },
+    },
+  };
+  await evaluateAgentAction({
+    actionName: 'scroll',
+    arguments: { direction: 'down', intent: 'Scroll down page' },
+    useDecisionModel: true,
+    decisionClient: mockDecisionClient,
+  });
+  assert.equal(gateCalls, 0, 'Scroll must skip decision model');
+  await evaluateAgentAction({
+    actionName: 'click',
+    arguments: { intent: 'Confirm settings change' },
+    useDecisionModel: true,
+    decisionClient: mockDecisionClient,
+  });
+  assert.equal(gateCalls, 1, 'Click with confirm verb must invoke decision model');
+  await evaluateAgentAction({
+    actionName: 'hotkey',
+    arguments: { keys: ['Ctrl', 'Enter'], intent: 'Run cell' },
+    useDecisionModel: true,
+    decisionClient: mockDecisionClient,
+  });
+  assert.equal(gateCalls, 2, 'Hotkey must invoke decision model');
+  pass('decision model gated off routine path and active for type/hotkey/risky verbs');
 
   // 8. Duplicate-click anti-loop blocker
   let dupExecCount = 0;

@@ -1073,6 +1073,14 @@ html.a11y-high-contrast :focus-visible {
   color: var(--warn);
 }
 
+.agent-step-pill[data-status="timing"] {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 3px 9px;
+  opacity: 0.68;
+  color: var(--ink-muted, inherit);
+}
+
 .agent-step-pill[data-status="blocked"],
 .agent-step-pill[data-status="error"],
 .agent-step-pill[data-status="declined"] {

@@ -748,6 +748,13 @@ async function sendWorkerCommand(cmd, timeoutMs = 10000) {
   });
 }
 
+export function warmUpDesktopExecutor() {
+  if (process.platform !== 'win32') return;
+  ensureWorker().catch(() => {
+    // Best-effort pre-warm; real actions will surface startup errors if any.
+  });
+}
+
 export function shutdownDesktopExecutor() {
   if (workerProc) {
     try {

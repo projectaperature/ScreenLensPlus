@@ -33,7 +33,7 @@ import { isAllowedRevealPath, searchLocalFiles } from './file-search.mjs';
 import { isAllowedAppTarget, resolveAppLaunch } from './app-launcher.mjs';
 import { runAgentTask } from './agent.mjs';
 import { createAgentCursorController } from './agent-cursor.mjs';
-import { shutdownDesktopExecutor } from './desktop-executor.mjs';
+import { shutdownDesktopExecutor, warmUpDesktopExecutor } from './desktop-executor.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1064,7 +1064,13 @@ function registerIpcHandlers() {
     return { ok: false };
   });
 
+  ipcMain.handle('agent:warmup', () => {
+    warmUpDesktopExecutor();
+    return { ok: true };
+  });
+
   ipcMain.handle('agent:start', async (event, payload) => {
+    warmUpDesktopExecutor();
     // Stop any previous run cleanly so only one agent controls the desktop at a time
     if (activeAgentRuns.size > 0) {
       abortAllAgentRuns('superseded', false);
@@ -1089,22 +1095,23 @@ function registerIpcHandlers() {
     };
     activeAgentRuns.set(requestId, runState);
 
-    const requestFrame = () =>
+    const requestFrame = (opts = null) =>
       new Promise((resolve) => {
         if (sender.isDestroyed() || runState.aborted) {
           resolve(null);
           return;
         }
         const captureId = crypto.randomUUID();
+        const isProbe = Boolean(opts && opts.purpose === 'probe');
         const timer = setTimeout(() => {
           pendingAgentCaptures.delete(captureId);
           resolve(null);
-        }, 8000);
+        }, isProbe ? 3000 : 8000);
         pendingAgentCaptures.set(captureId, (frame) => {
           clearTimeout(timer);
           resolve(frame || null);
         });
-        sender.send('agent:captureRequest', { captureId });
+        sender.send('agent:captureRequest', isProbe ? { captureId, probe: true } : { captureId });
       });
 
     const requestConfirmation = (info) =>
@@ -1173,8 +1180,9 @@ function registerIpcHandlers() {
           screenHeight,
           liveExecution: Boolean(prefs.allowLiveInput),
           useDecisionSafety: Boolean(prefs.useDecisionSafety),
-          thinkingLevel: typeof payload?.thinkingLevel === 'string' ? payload.thinkingLevel : 'medium',
-          resolution: typeof payload?.resolution === 'string' ? payload.resolution : 'high',
+          thinkingLevel: typeof payload?.thinkingLevel === 'string' ? payload.thinkingLevel : 'low',
+          resolution: typeof payload?.resolution === 'string' ? payload.resolution : 'medium',
+          historyMode: payload?.historyMode === 'chained' ? 'chained' : 'stateless',
           requestFrame,
           requestConfirmation,
           onEvent: emit,
@@ -1488,5 +1496,8 @@ if (!gotLock) {
     tray.on('click', () => toggleOverlay());
     registerHotkey(prefs.hotkey);
     updateTrayMenu();
+    if (prefs.allowLiveInput) {
+      warmUpDesktopExecutor();
+    }
   });
 }

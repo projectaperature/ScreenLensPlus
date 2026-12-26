@@ -6,6 +6,8 @@ const HISTORY_STORAGE_KEY = 'screenlens.sessions.v1';
 const MAX_HISTORY_SESSIONS = 30;
 const MAX_SESSION_MESSAGES = 40;
 const MAX_FULL_EDGE = 2560;
+const AGENT_MAX_EDGE = 1366;
+const AGENT_PROBE_EDGE = 320;
 const GENIE_OPEN_MS = 380;
 const GENIE_CLOSE_MS = 260;
 
@@ -1011,7 +1013,7 @@ async function refreshSources() {
  * Sample a single transient frame from live <video> into RAM strictly on submit.
  * Immediately clears & zeroes the offscreen <canvas> so no frame persists anywhere.
  */
-function sampleTransientFrameFromLiveVideo(mimeType = 'image/jpeg') {
+function sampleTransientFrameFromLiveVideo(mimeType = 'image/jpeg', maxEdge = MAX_FULL_EDGE) {
   const vw = el.liveVideo.videoWidth;
   const vh = el.liveVideo.videoHeight;
   if (!state.stream || !vw || !vh) return null;
@@ -1019,8 +1021,8 @@ function sampleTransientFrameFromLiveVideo(mimeType = 'image/jpeg') {
   let outW = vw;
   let outH = vh;
   const longest = Math.max(vw, vh);
-  if (longest > MAX_FULL_EDGE) {
-    const scale = MAX_FULL_EDGE / longest;
+  if (longest > maxEdge) {
+    const scale = maxEdge / longest;
     outW = Math.max(1, Math.round(vw * scale));
     outH = Math.max(1, Math.round(vh * scale));
   }
@@ -1039,6 +1041,60 @@ function sampleTransientFrameFromLiveVideo(mimeType = 'image/jpeg') {
   canvas.height = 0;
   const base64 = encoded.slice(encoded.indexOf(',') + 1);
   return { mimeType: safeMime, data: base64, label: 'full' };
+}
+
+function uint8ToBase64(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Non-blocking frame sampler for Agent Mode using OffscreenCanvas.convertToBlob().
+ * Falls back to the sync canvas path if OffscreenCanvas is unavailable.
+ */
+async function sampleTransientFrameAsync(mimeType = 'image/png', maxEdge = AGENT_MAX_EDGE) {
+  const vw = el.liveVideo.videoWidth;
+  const vh = el.liveVideo.videoHeight;
+  if (!state.stream || !vw || !vh) return null;
+
+  if (typeof OffscreenCanvas !== 'function') {
+    return sampleTransientFrameFromLiveVideo(mimeType, maxEdge);
+  }
+
+  let outW = vw;
+  let outH = vh;
+  const longest = Math.max(vw, vh);
+  if (longest > maxEdge) {
+    const scale = maxEdge / longest;
+    outW = Math.max(1, Math.round(vw * scale));
+    outH = Math.max(1, Math.round(vh * scale));
+  }
+
+  const canvas = new OffscreenCanvas(outW, outH);
+  if (typeof canvas.convertToBlob !== 'function') {
+    return sampleTransientFrameFromLiveVideo(mimeType, maxEdge);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(el.liveVideo, 0, 0, outW, outH);
+  const safeMime = mimeType === 'image/png' ? 'image/png' : 'image/jpeg';
+  try {
+    const blobOpts = safeMime === 'image/jpeg'
+      ? { type: safeMime, quality: 0.85 }
+      : { type: safeMime };
+    const blob = await canvas.convertToBlob(blobOpts);
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const data = uint8ToBase64(bytes);
+    bytes.fill(0);
+    return { mimeType: safeMime, data, label: maxEdge <= AGENT_PROBE_EDGE ? 'probe' : 'full' };
+  } finally {
+    ctx.clearRect(0, 0, outW, outH);
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 function appendUserMessage(question) {
@@ -1258,8 +1314,8 @@ async function runAgentSubmit(goal) {
     startResult = await api.agentStart({
       goal,
       model: state.uiPrefs.model || state.defaultModel || 'gemini-4-hydrogen',
-      thinkingLevel: state.uiPrefs.thinkingLevel || 'medium',
-      resolution: state.uiPrefs.resolution || 'high',
+      thinkingLevel: state.uiPrefs.thinkingLevel || 'low',
+      resolution: state.uiPrefs.resolution === 'ultra_high' ? 'ultra_high' : 'medium',
     });
   } catch (err) {
     msg.statusText.textContent = err?.message || 'Failed to start agent.';
@@ -1312,6 +1368,19 @@ async function runAgentSubmit(goal) {
       pill.firstChild.textContent = `${evt.actionName}: ${evt.detail || evt.intent || ''}`;
       const coordStr = evt.coords ? `(${evt.coords.x},${evt.coords.y}) ` : '';
       pill.lastChild.textContent = `${coordStr}${evt.status}`;
+      if (isNearBottom()) scrollToBottom();
+    } else if (evt.type === 'timing') {
+      const fmtSec = (ms) => `${((Number(ms) || 0) / 1000).toFixed(1)}s`;
+      const timingPill = document.createElement('div');
+      timingPill.className = 'agent-step-pill';
+      timingPill.dataset.status = 'timing';
+      const left = document.createElement('span');
+      left.textContent = `Step ${evt.step} · model ${fmtSec(evt.modelMs)} · capture ${fmtSec(evt.captureMs)} · act ${fmtSec(evt.execMs)} · settle ${fmtSec(evt.settleMs)}`;
+      const right = document.createElement('span');
+      right.className = 'agent-step-meta';
+      right.textContent = fmtSec(evt.totalMs);
+      timingPill.append(left, right);
+      stepList.appendChild(timingPill);
       if (isNearBottom()) scrollToBottom();
     } else if (evt.type === 'safety_request') {
       showAgentConfirm(evt);
@@ -1744,6 +1813,10 @@ function bindEvents() {
     state.uiPrefs.agentMode = !state.uiPrefs.agentMode;
     saveUiPrefs();
     syncAgentModeUi();
+    if (state.uiPrefs.agentMode) {
+      api.agentWarmup?.();
+      if (!state.stream) startLiveStream().catch(() => {});
+    }
     el.questionInput.focus();
   });
   el.agentConfirmAllow?.addEventListener('click', () => {
@@ -1922,6 +1995,10 @@ function bindEvents() {
     state.uiPrefs.agentMode = el.agentModeCheckbox.checked;
     saveUiPrefs();
     syncAgentModeUi();
+    if (state.uiPrefs.agentMode) {
+      api.agentWarmup?.();
+      if (!state.stream) startLiveStream().catch(() => {});
+    }
   });
   el.allowLiveInputCheckbox?.addEventListener('change', async () => {
     await updateWindowPref({ allowLiveInput: el.allowLiveInputCheckbox.checked });
@@ -1957,7 +2034,11 @@ function bindEvents() {
     let frame = null;
     try {
       if (!state.stream) await startLiveStream();
-      if (state.stream) frame = sampleTransientFrameFromLiveVideo('image/png');
+      if (state.stream) {
+        frame = payload?.probe
+          ? await sampleTransientFrameAsync('image/jpeg', AGENT_PROBE_EDGE)
+          : await sampleTransientFrameAsync('image/png', AGENT_MAX_EDGE);
+      }
     } catch {
       frame = null;
     }

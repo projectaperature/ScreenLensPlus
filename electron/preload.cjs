@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('screenLens', {
   agentStart: (payload) => ipcRenderer.invoke('agent:start', payload),
   agentAbort: (requestId) => ipcRenderer.invoke('agent:abort', { requestId }),
   agentConfirm: (actionId, approved) => ipcRenderer.invoke('agent:confirm', { actionId, approved: Boolean(approved) }),
+  agentWarmup: () => ipcRenderer.invoke('agent:warmup'),
   sendAgentFrame: (captureId, frame) => ipcRenderer.invoke('agent:captureReply', { captureId, frame }),
 
   hideWindow: () => ipcRenderer.invoke('window:hide'),

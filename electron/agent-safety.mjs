@@ -31,6 +31,16 @@ const DANGEROUS_KEY_COMBOS = new Set([
 
 const SENSITIVE_WINDOW_RE = /(1password|bitwarden|keepass|lastpass|dashlane|keeper|nordpass|proton pass|authenticator|wallet|windows security)/i;
 
+const DECISION_MODEL_ACTIONS = new Set([
+  'type',
+  'press_key',
+  'hotkey',
+  'key_combo',
+  'key_combination',
+]);
+
+const DECISION_RISK_VERB_RE = /\b(send|submit|delete|confirm|pay|buy|post|publish|purchase|transfer|remove|erase)\b/i;
+
 /**
  * Evaluate a proposed desktop action before dispatching it to the OS executor.
  *
@@ -106,7 +116,11 @@ export async function evaluateAgentAction({
   }
 
   // 5. Optional calibrated risk scoring via gemini-decision-2 (v1beta)
-  if (useDecisionModel && (decisionClient || apiKey)) {
+  // Keep off the routine path: only invoke for typing, hotkeys, or intents with risky verbs.
+  const shouldRunDecisionModel =
+    DECISION_MODEL_ACTIONS.has(actionName) ||
+    (intent.length > 0 && DECISION_RISK_VERB_RE.test(intent));
+  if (useDecisionModel && shouldRunDecisionModel && (decisionClient || apiKey)) {
     try {
       const client = decisionClient || new GoogleGenAI({ apiKey, httpOptions: { apiVersion: 'v1beta' } });
       const inputs = [
