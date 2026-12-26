@@ -44,12 +44,16 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         shell: pwsh
         run: |
+          $tag = $env:TAG
+          $repo = $env:GITHUB_REPOSITORY
           $assets = Get-ChildItem -Path dist -Include *.exe,*.blockmap -Recurse | Select-Object -ExpandProperty FullName
           if (-not $assets) {
             throw "No installer executables found in dist/"
           }
-          $exists = gh release view $TAG 2>$null
+          Write-Host "Uploading to $repo release $tag :"
+          $assets | ForEach-Object { Write-Host "  - $_" }
+          gh release view $tag --repo $repo 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $TAG --title "ScreenLens+ $TAG" --generate-notes
+            gh release create $tag --repo $repo --title "ScreenLens+ $tag" --generate-notes
           }
-          gh release upload $TAG $assets --clobber
+          gh release upload $tag --repo $repo $assets --clobber
