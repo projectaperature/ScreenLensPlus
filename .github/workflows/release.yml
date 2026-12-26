@@ -46,7 +46,7 @@ jobs:
         run: |
           $tag = $env:TAG
           $repo = $env:GITHUB_REPOSITORY
-          $assets = Get-ChildItem -Path dist -Include *.exe,*.blockmap -Recurse | Select-Object -ExpandProperty FullName
+          $assets = Get-ChildItem -Path dist -File | Where-Object { $_.Extension -eq '.exe' } | Select-Object -ExpandProperty FullName
           if (-not $assets) {
             throw "No installer executables found in dist/"
           }
