@@ -15,7 +15,7 @@ import {
   getActiveWindowTitle,
 } from './desktop-executor.mjs';
 
-export const DEFAULT_AGENT_MODEL = 'gemini-helium';
+export const DEFAULT_AGENT_MODEL = 'gemini-4-hydrogen';
 export const MAX_AGENT_STEPS = 16;
 
 export const AGENT_SYSTEM_PROMPT = [

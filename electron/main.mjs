@@ -1046,6 +1046,7 @@ function registerIpcHandlers() {
         await runAgentTask({
           goal: payload?.goal,
           apiKey: getActiveApiKey(),
+          model: typeof payload?.model === 'string' && payload.model.trim() ? payload.model.trim() : undefined,
           screenWidth,
           screenHeight,
           liveExecution: Boolean(prefs.allowLiveInput),

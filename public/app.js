@@ -1228,7 +1228,7 @@ async function runAgentSubmit(goal) {
 
   const stepList = document.createElement('div');
   stepList.className = 'agent-step-list';
-  msg.body.replaceChildren(stepList);
+  msg.body.appendChild(stepList);
   const stepPills = new Map();
 
   let fullText = '';
@@ -1236,9 +1236,13 @@ async function runAgentSubmit(goal) {
 
   let startResult;
   try {
-    startResult = await api.agentStart({ goal });
+    startResult = await api.agentStart({
+      goal,
+      model: state.uiPrefs.model || state.defaultModel || 'gemini-4-hydrogen',
+    });
   } catch (err) {
     msg.statusText.textContent = err?.message || 'Failed to start agent.';
+    msg.wrap.querySelector('.pulse-dot')?.remove();
     setStreamingUi(false);
     return;
   }
@@ -1256,8 +1260,9 @@ async function runAgentSubmit(goal) {
       msg.statusText.textContent = evt.detail || evt.state;
       if (evt.state === 'acting' || evt.state === 'thinking') {
         setVisualState('thinking');
-      } else if (evt.state === 'stopped') {
-        setVisualState('idle');
+      } else if (evt.state === 'stopped' || evt.state === 'idle') {
+        msg.wrap.querySelector('.pulse-dot')?.remove();
+        setVisualState(state.stream ? 'live' : 'idle');
       }
     } else if (evt.type === 'delta' && evt.text) {
       fullText += (fullText ? '\n' : '') + evt.text;
@@ -1287,10 +1292,13 @@ async function runAgentSubmit(goal) {
     } else if (evt.type === 'safety_request') {
       showAgentConfirm(evt);
     } else if (evt.type === 'error') {
-      showNotice(evt.message || 'Agent error.');
-      msg.statusText.textContent = 'Error';
+      const errMsg = evt.message || 'Agent error.';
+      showNotice(errMsg, 9000);
+      msg.statusText.textContent = `Error: ${errMsg}`;
+      msg.wrap.querySelector('.pulse-dot')?.remove();
     } else if (evt.type === 'end') {
       hideAgentConfirm();
+      msg.wrap.querySelector('.pulse-dot')?.remove();
       if (state.activeAgentRequestId === reqId) {
         state.activeAgentRequestId = null;
         state.activeAgentHandler = null;
@@ -1298,7 +1306,7 @@ async function runAgentSubmit(goal) {
         setStreamingUi(false);
         el.newChatBtn.hidden = false;
         state.turnCount += 1;
-        attachCopyHandler(msg.copyBtn, fullText || 'Agent task completed.');
+        attachCopyHandler(msg.copyBtn, fullText || msg.statusText.textContent || 'Done.');
         msg.footer.hidden = false;
         if (isNearBottom()) scrollToBottom();
       }

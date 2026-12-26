@@ -1,6 +1,6 @@
 {
   "name": "screen-lens-plus",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "ScreenLens+ — Floating Electron overlay with Ask Mode and Freefall-style Gemini Computer Use Agent Mode.",
   "main": "electron/main.mjs",
   "type": "module",
